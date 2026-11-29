@@ -5,7 +5,7 @@
     var HOME = 'https://anitube.in.ua/';
     var API = 'https://anitube-lampa-proxy.netlify.app/.netlify/functions/anitube';
     var COMPONENT = 'anitube';
-    var VERSION = '2.0.37';
+    var VERSION = '2.0.38';
     var WATCHED_PERCENT = 85;
     var PLAYLIST_AHEAD = 15, PLAYLIST_BEHIND = 3, NEIGHBOUR_GRACE = 2000, SEARCH_BUDGET = 5000;
     // uafix needs one page request per episode, so their window around the chosen episode is smaller.
@@ -128,15 +128,15 @@
         var names = Object.keys(qualities || {}).sort(function (a, b) { return parseInt(b, 10) - parseInt(a, 10); });
         if (!names.length) return {url: stream};
         var choices = {};
-        if (adaptive) choices.AUTO = {url: stream, call: function (item, done) { done(stream); }};
+        if (adaptive) choices.AUTO = {call: function (item, done) { done(stream); }};
         names.forEach(function (name, index) {
             var url = qualities[name];
             // Lampa's documented quality callbacks keep manual selection, while a saved global 480p
             // preference cannot replace this episode's maximum start. No global setting is changed.
             choices[name] = {call: function (item, done) { done(url); }};
-            if (!index && !adaptive) choices[name].url = url;
+            if (!index) choices[name].url = url;
         });
-        return {url: adaptive ? stream : qualities[names[0]], quality: choices};
+        return {url: qualities[names[0]], quality: choices};
     }
     // Lampa otherwise runs a second HLS parser even when a native stream is already prepared.
     // The public change_quality argument skips that parser, without changing the video engine.
@@ -160,16 +160,17 @@
         if (state.player.url === state.wrapper) state.player.url = state.original;
         nativePlayback = null;
     }
-    function streamInfo(url, done) {
+    function streamInfo(url, done, scope) {
         if (!media(url) || !/\.m3u8(?:[?#]|$)/i.test(url)) return done({height: 0, bandwidth: 0});
         var finished = false;
         var timer = setTimeout(function () { finish({height: 0, bandwidth: 0}); }, 8000);
         function finish(info) { if (finished) return; finished = true; clearTimeout(timer); done(info); }
         function read(value) { finish(hlsInfo(value, url)); }
         if (window.Lampa && Lampa.Platform && Lampa.Platform.is('android')) {
-            direct(url, {dataType: 'text'}, read, function () { finish({height: 0, bandwidth: 0}); });
+            direct(url, {dataType: 'text'}, read, function () { finish({height: 0, bandwidth: 0}); }, scope);
         } else {
-            $.ajax({url: url, dataType: 'text', timeout: 7000, success: read, error: function () { finish({height: 0, bandwidth: 0}); }});
+            var req = $.ajax({url: url, dataType: 'text', timeout: 7000, success: read, error: function () { finish({height: 0, bandwidth: 0}); }});
+            if (scope && scope.requests && req) scope.requests.push(req);
         }
     }
 
@@ -2313,6 +2314,61 @@
             return value === true || value === 'true' || value === 1 || value === '1';
         } catch (e) { return true; }
     }
+    var BEST_QUALITY_BUDGET = 3000;
+    function bestQualitySourceEnabled() {
+        try {
+            var value = Lampa.Storage.field('anitube_best_quality_source');
+            if (value == null || value === '') return true;
+            return value === true || value === 'true' || value === 1 || value === '1';
+        } catch (e) { return true; }
+    }
+    function qualityVoiceMode() {
+        try {
+            var value = String(Lampa.Storage.field('anitube_quality_voice_mode') || '').trim();
+            if (value === 'quality_first' || value === 'dub_first' || value === 'anime_quality') return value;
+        } catch (e) {}
+        return 'anime_quality';
+    }
+    function isSubtitleLabel(label) {
+        return /субтитр|сабы/i.test(String(label || ''));
+    }
+    function isRussianLabel(label) {
+        return /\(рос\.?\)|російськ/i.test(String(label || ''));
+    }
+    function preferDubOverSubs(movie, savedVoice) {
+        if (savedVoice && isSubtitleLabel(savedVoice)) return false;
+        var mode = qualityVoiceMode();
+        if (mode === 'quality_first') return false;
+        if (mode === 'dub_first') return true;
+        return cardContentType(movie) !== 'anime';
+    }
+    function compareQualityCandidates(a, b, opts) {
+        opts = opts || {};
+        var ruDiff = (a.isRussian ? 1 : 0) - (b.isRussian ? 1 : 0);
+        if (ruDiff) return ruDiff;
+        if (opts.preferDub) {
+            var dubDiff = (a.isSubs ? 1 : 0) - (b.isSubs ? 1 : 0);
+            if (dubDiff) return dubDiff;
+        }
+        if (opts.isTv) {
+            var epDiff = (b.maxEpisode || 0) - (a.maxEpisode || 0);
+            if (epDiff) return epDiff;
+            var targetDiff = (b.hasTarget ? 1 : 0) - (a.hasTarget ? 1 : 0);
+            if (targetDiff) return targetDiff;
+        }
+        var heightDiff = (b.height || 0) - (a.height || 0);
+        if (heightDiff) return heightDiff;
+        var bwDiff = (b.bandwidth || 0) - (a.bandwidth || 0);
+        if (bwDiff) return bwDiff;
+        if (a.source === b.source) {
+            var savedDiff = (b.savedVoiceMatch ? 1 : 0) - (a.savedVoiceMatch ? 1 : 0);
+            if (savedDiff) return savedDiff;
+            var localDubDiff = (a.isSubs ? 1 : 0) - (b.isSubs ? 1 : 0);
+            if (localDubDiff) return localDubDiff;
+            return (a.voiceIndex || 0) - (b.voiceIndex || 0);
+        }
+        return (a.orderIndex || 0) - (b.orderIndex || 0);
+    }
     function sourceSettings() {
         var back = Lampa.Controller.enabled().name;
         function change(picked, row) {
@@ -2725,8 +2781,10 @@
             Lampa.Storage.set('anitube_choice', all);
         }
         var key = String(movie.id || movie.original_title || movie.title || '');
-        var source = object.aniSource === 'anitube' && sourceAllowed('anitube') ? 'anitube' : sourceOrderFor(movie)[0] || '';
+        var forcedAnitube = object.aniSource === 'anitube' && sourceAllowed('anitube');
+        var source = forcedAnitube ? 'anitube' : sourceOrderFor(movie)[0] || '';
         object.aniSource = '';
+        var cancelQualityProbe = null;
         var qualityCache = {}, qualityBusy = 0, qualityQueue = [], streamMetadata = {}, streamWaiting = {};
         var extraTerms = [], extraRu = '', lastQueries = [], openSeq = 0, seasonOrder = [];
         // Extra names for a source in its own language; scoring compares a result with every name the card has.
@@ -2764,6 +2822,7 @@
             launching = false;
             stopAttempt();
             refreshEpisodes = null;
+            if (cancelQualityProbe) { cancelQualityProbe(); cancelQualityProbe = null; }
             if (cancelUafilms) { cancelUafilms(); cancelUafilms = null; }
             if (cancelPlay) { cancelPlay(); cancelPlay = null; }
         }
@@ -2954,15 +3013,19 @@
                 self.empty('Усі джерела для цієї картки приховані або вимкнені. Увімкни потрібні: Налаштування → ДубльUA → Показати / сховати джерела.');
                 return this.render();
             }
-            beginAttempt();
-            searchScreen();
-            // AniTube can reuse an exact detail page when it is already the chosen source.
-            var choice = rememberedTitle(saved(key), source);
-            if (source === 'anitube' && /^https:\/\/anitube\.in\.ua\/\d+-[^/?#]+\.html$/.test(choice.title || '')) {
-                var selected = {url: choice.title, title: choice.name || displayName(), matched: !!choice.name && titleScore([choice.name], fullNames(movie, []).map(nameWords).filter(function (n) { return n.length; })) > 0};
-                results = [selected];
-                self.openTitle(selected);
-                return this.render();
+            var initialOrder = sourceOrderFor(movie);
+            var useBestQuality = !forcedAnitube && !manual && bestQualitySourceEnabled() && autoSourceSwitchEnabled() && initialOrder.length > 1;
+            if (!useBestQuality) {
+                beginAttempt();
+                searchScreen();
+                // AniTube can reuse an exact detail page when it is already the chosen source.
+                var choice = rememberedTitle(saved(key), source);
+                if (source === 'anitube' && /^https:\/\/anitube\.in\.ua\/\d+-[^/?#]+\.html$/.test(choice.title || '')) {
+                    var selected = {url: choice.title, title: choice.name || displayName(), matched: !!choice.name && titleScore([choice.name], fullNames(movie, []).map(nameWords).filter(function (n) { return n.length; })) > 0};
+                    results = [selected];
+                    self.openTitle(selected);
+                    return this.render();
+                }
             }
             // Fetch additional names in the background while the card's own title is searched.
             var gathered = [], waiting = 2;
@@ -2978,7 +3041,8 @@
             }
             tmdbTitles(movie, function (list) { got(0, list); }, titleScope);
             anilistTitles(movie, function (list) { got(1, list); }, titleScope);
-            self.search();
+            if (useBestQuality) probeBestQualitySource(initialOrder);
+            else self.search();
             return this.render();
         };
 
@@ -3199,7 +3263,8 @@
                 var info = episodeInfo(episode.title, item.title);
                 var tl = episodeTimeline(episode, info);
                 var entry = {url: episode.url, ref: episode.ref, kind: episode.kind, wantSubtitles: episode.subtitles, subtitles: episode.subs, quality: episode.quality || 0, supported: voice.supported !== false, player: voice.player || '', info: info, title: info.label, sourceEpisode: episode, timeline: tl.view, timelineHashes: tl.hashes};
-                if (episode.streamInfo) { entry.streamInfo = episode.streamInfo; entry.streamInfoUrl = episode.url; }
+                if (episode.stream) entry.stream = episode.stream;
+                if (episode.streamInfo) { entry.streamInfo = episode.streamInfo; entry.streamInfoUrl = episode.streamInfoUrl || episode.stream || episode.url; }
                 return entry;
             });
             entries = episodeOrder(entries, false).map(function (index) { return entries[index]; });
@@ -3360,19 +3425,23 @@
         }
         function prepareStream(entry, url, done) {
             if (moonPage(entry.url)) return done();
-            if (tvPlatform() && (/^https:\/\/ashdi\.vip\//i.test(url) || (source === 'dorama' && !!doramaMedia(url)) || (source === 'bamboo' && bambooMedia(url)))) {
-                done(); // Optional quality metadata never delays native playback.
-                inspectStream(entry, url, function (info) {
-                    var work = Lampa.Player.playdata && Lampa.Player.playdata();
-                    if (closed || !work || work.anitube_owner !== playbackOwner || work.anitube_source_url !== entry.url || work.quality) return;
-                    var file = playbackFile(url, info, true);
-                    if (file.quality) { work.quality = file.quality; if (Lampa.PlayerPanel && Lampa.PlayerPanel.quality) Lampa.PlayerPanel.quality(file.quality, work.url); }
-                });
-                return;
-            }
+            if (entry.streamInfo && entry.streamInfoUrl === url) return done();
+            var native = tvPlatform() && (/^https:\/\/ashdi\.vip\//i.test(url) || (source === 'dorama' && !!doramaMedia(url)) || (source === 'bamboo' && bambooMedia(url)));
             var finished = false;
             var timer = setTimeout(finish, 1500);
-            function finish() { if (finished) return; finished = true; clearTimeout(timer); done(); }
+            function finish(info) {
+                if (finished) {
+                    if (native && info) {
+                        var work = Lampa.Player.playdata && Lampa.Player.playdata();
+                        if (!closed && work && work.anitube_owner === playbackOwner && work.anitube_source_url === entry.url && !work.quality) {
+                            var file = playbackFile(url, info, true);
+                            if (file.quality) { work.quality = file.quality; if (Lampa.PlayerPanel && Lampa.PlayerPanel.quality) Lampa.PlayerPanel.quality(file.quality, work.url); }
+                        }
+                    }
+                    return;
+                }
+                finished = true; clearTimeout(timer); done();
+            }
             inspectStream(entry, url, finish);
         }
         function pumpQuality() {
@@ -3550,10 +3619,7 @@
             send();
         };
 
-        this.search = function () {
-            var requestId = ++searchRequestId;
-            var queries = manual ? [manual] : nameTiers(movie, termsFor(sourceLanguage(source)), sourceLanguage(source)).reduce(function (all, tier) { return all.concat(tier); }, []);
-            lastQueries = queries;
+        function sourceSearchSpec(src) {
             var where = function (m) { return (m ? 'за запитом «' + m + '»' : 'за назвою цієї картки') + ' нічого не знайдено'; };
             var kodikIdsAsked = false;
             var specs = {
@@ -3641,9 +3707,582 @@
                     }
                 }
             };
+            return specs[src];
+        }
+
+        this.search = function () {
+            var requestId = ++searchRequestId;
+            var queries = manual ? [manual] : nameTiers(movie, termsFor(sourceLanguage(source)), sourceLanguage(source)).reduce(function (all, tier) { return all.concat(tier); }, []);
+            lastQueries = queries;
             if (source === 'uafilms') return this.searchUafilms(queries);
-            this.searchMany(specs[source], requestId);
+            this.searchMany(sourceSearchSpec(source), requestId);
         };
+
+        // Parallel best-quality source probing: queries allowed sources concurrently within BEST_QUALITY_BUDGET,
+        // picks the source/voice with the freshest episode coverage and highest video resolution/bitrate.
+        function probeBestQualitySource(order) {
+            invalidateWork();
+            var stopped = false, settled = false, budgetExpired = false;
+            var startedAt = Date.now();
+            var jobs = [], ready = [], ambiguous = [], refreshers = [];
+            var savedChoice = saved(key);
+            var wantedVoice = savedChoice.voice || '';
+            var preferDub = preferDubOverSubs(movie, wantedVoice);
+            var rankOpts = {isTv: isTv, preferDub: preferDub};
+
+            self.draw('Шукаю найкращу якість на доступних джерелах…', true);
+            self.activity.loader(false);
+            self.start(true);
+
+            function remainingBudget() {
+                return Math.max(0, BEST_QUALITY_BUDGET - (Date.now() - startedAt) - 100);
+            }
+            function cleanupAll() {
+                stopped = true;
+                clearTimeout(budgetTimer);
+                clearTimeout(hardTimer);
+                refreshSearch = null;
+                jobs.forEach(function (job) {
+                    if (job.cancelExtra) { try { job.cancelExtra(); } catch (e) {} }
+                    cancelRequests(job.scope);
+                });
+            }
+            cancelQualityProbe = cleanupAll;
+
+            function bestReady() {
+                if (!ready.length) return null;
+                return ready.slice().sort(function (a, b) { return compareQualityCandidates(a, b, rankOpts); })[0];
+            }
+            function shouldEarlyExit() {
+                var best = bestReady();
+                if (!best || best.height < 1080) return false;
+                for (var i = 0; i < best.orderIndex; i++) {
+                    if (!jobs[i] || !jobs[i].done) return false;
+                }
+                return true;
+            }
+            function allDone() {
+                return jobs.every(function (job) { return job.done; });
+            }
+            function settle() {
+                if (settled || stopped || closed) return;
+                settled = true;
+                cleanupAll();
+                cancelQualityProbe = null;
+
+                var winner = bestReady();
+                if (winner) {
+                    source = winner.source;
+                    manual = manualFor(source);
+                    results = winner.results || [winner.item];
+                    assignSeasons(results);
+                    item = winner.item;
+                    seasons = winner.seasons || {};
+                    season = winner.season || 0;
+                    voices = winner.voices || [];
+                    voiceIndex = winner.voiceIndex || 0;
+                    sourceState[source] = 'ok';
+                    if (attempted.indexOf(source) < 0) attempted.push(source);
+                    var titles = Object.assign({}, saved(key).titles || {});
+                    titles[source] = {title: item.url, name: item.title};
+                    remember(key, {titles: titles});
+                    if (pendingFollow && source === 'anitube') { pendingFollow = false; followAdd(movie, item); }
+                    self.focusEpisode = true;
+                    self.draw();
+                    self.loading(false);
+                    self.start(true);
+                    return;
+                }
+                if (ambiguous.length) {
+                    ambiguous.sort(function (a, b) { return a.orderIndex - b.orderIndex; });
+                    var amb = ambiguous[0];
+                    source = amb.source;
+                    manual = manualFor(source);
+                    results = amb.results;
+                    assignSeasons(results);
+                    item = null;
+                    seasons = {};
+                    season = 0;
+                    voices = [];
+                    voiceIndex = 0;
+                    self.draw();
+                    self.loading(false);
+                    self.start(true);
+                    return;
+                }
+                order.forEach(function (src) { if (attempted.indexOf(src) < 0) attempted.push(src); });
+                source = order[0] || source;
+                self.empty('Не вдалося знайти придатне відео на доступних джерелах.');
+            }
+            function onJobFinished(job) {
+                if (settled || stopped || closed) return;
+                job.done = true;
+                if (allDone() || shouldEarlyExit() || (budgetExpired && ready.length > 0)) settle();
+            }
+
+            var budgetTimer = setTimeout(function () {
+                if (settled || stopped || closed) return;
+                budgetExpired = true;
+                if (ready.length > 0) settle();
+            }, BEST_QUALITY_BUDGET);
+            var hardTimer = setTimeout(function () {
+                if (!settled && !stopped && !closed) settle();
+            }, SEARCH_BUDGET);
+
+            refreshSearch = function () {
+                if (settled || stopped || closed) return;
+                refreshers.forEach(function (fn) { try { fn(); } catch (e) {} });
+            };
+
+            function resolveProbeEpisode(src, ep, chosenItem, job, onStream) {
+                if (stopped || settled || closed) return;
+                if (!ep) return onStream('', 0, null);
+                if (src === 'kodik') return onStream('', 0, null);
+                if (ep.stream) return inspectProbeStream(ep, ep.stream, ep.quality || 0, job, onStream);
+                if (media(ep.url)) return inspectProbeStream(ep, ep.url, ep.quality || 0, job, onStream);
+                function inspect(url, knownQuality, subs) {
+                    if (stopped || settled || closed) return;
+                    if (subs && subs.length) ep.subs = subs;
+                    if (!url) return onStream('', knownQuality || 0, null);
+                    ep.stream = url;
+                    inspectProbeStream(ep, url, knownQuality || 0, job, onStream);
+                }
+                function fail() { onStream('', ep.quality || 0, null); }
+                if (src === 'uafix') return uafixStream(ep.url, ep.kind, function (stream, subs) { inspect(stream, 0, subs); }, fail);
+                if (src === 'dorama') return doramaStream(ep.ref, function (stream, subs) { inspect(stream, 0, subs); }, fail);
+                if (src === 'animeon') return animeonStream(ep.ref, ep.subtitles, function (stream, subs) { inspect(stream, 0, subs); }, fail);
+                if (src === 'uafilms' && ep.ref && ep.ref.variantObj) {
+                    var v = ep.ref.variantObj;
+                    if (v.page) {
+                        if (moonPage(v.page)) return moonStream(v.page, function (stream, subs, q) { inspect(stream, q, subs); }, fail);
+                        if (zetPage(v.page)) return zetStream(v.page, function (stream, subs) { inspect(stream, 0, subs); }, fail);
+                        return ashdiStream(v.page, function (stream, subs) { inspect(stream, 0, subs); }, fail);
+                    }
+                    if (v.relay) return inspect(uafilmsPlayUrl(v, ep.ref.season, ep.ref.episode), 0, []);
+                    return fail();
+                }
+                if (moonPage(ep.url)) return moonStream(ep.url, function (stream, subs, q) { inspect(stream, q, subs); }, fail);
+                if (ashdiPage(ep.url)) return ashdiStream(ep.url, function (stream, subs) { inspect(stream, 0, subs); }, fail);
+                fail();
+            }
+            function inspectProbeStream(ep, url, knownQuality, job, onStream) {
+                if (stopped || settled || closed) return;
+                if (moonPage(ep.url)) {
+                    if (knownQuality) ep.quality = knownQuality;
+                    return onStream(url, knownQuality || 0, null);
+                }
+                if (streamMetadata[url]) {
+                    var cached = streamMetadata[url];
+                    ep.streamInfo = cached;
+                    ep.streamInfoUrl = url;
+                    if (cached.height) ep.quality = cached.height;
+                    if (ep.url) qualityCache[ep.url] = cached;
+                    return onStream(url, cached.height || knownQuality || 0, cached);
+                }
+                streamInfo(url, function (info) {
+                    if (stopped || settled || closed) return;
+                    if (info && (info.height || info.bandwidth)) {
+                        streamMetadata[url] = info;
+                        ep.streamInfo = info;
+                        ep.streamInfoUrl = url;
+                        if (info.height) ep.quality = info.height;
+                        if (ep.url) qualityCache[ep.url] = info;
+                    }
+                    onStream(url, (info && info.height) || knownQuality || 0, info || null);
+                }, job.scope);
+            }
+
+            function evaluateVoices(src, orderIndex, resultsList, chosenItem, seasonsMap, seasonNum, voicesList, job) {
+                if (stopped || settled || closed) return;
+                var supported = [];
+                (voicesList || []).forEach(function (v, idx) {
+                    if (!v || v.supported === false || !v.episodes || !v.episodes.length) return;
+                    var mapped = v.episodes.map(function (ep) {
+                        var info = episodeInfo(ep.title, chosenItem.title);
+                        var tl = episodeTimeline(ep, info);
+                        return {ep: ep, info: info, timeline: tl.view};
+                    });
+                    var ord = episodeOrder(mapped, false).map(function (i) { return mapped[i]; });
+                    var maxEp = ord.reduce(function (m, x) { return Math.max(m, (x.info && x.info.number) || 0); }, 0) || ord.length;
+                    var lastWatched = -1;
+                    ord.forEach(function (x, i) { if (x.timeline && x.timeline.percent > 0) lastWatched = i; });
+                    var targetIdx = lastWatched < 0 ? 0 : (ord[lastWatched].timeline.percent >= WATCHED_PERCENT ? Math.min(lastWatched + 1, ord.length - 1) : lastWatched);
+                    var targetWrap = ord[targetIdx] || ord[0];
+                    supported.push({
+                        voice: v,
+                        voiceIndex: idx,
+                        maxEpisode: maxEp,
+                        hasTarget: !!targetWrap,
+                        targetEp: targetWrap ? targetWrap.ep : null,
+                        isSubs: isSubtitleLabel(v.label),
+                        isRussian: !!RUSSIAN_SOURCES[src] || isRussianLabel(v.label),
+                        savedVoiceMatch: !!wantedVoice && v.label === wantedVoice
+                    });
+                });
+                if (!supported.length) {
+                    sourceState[src] = 'empty';
+                    return onJobFinished(job);
+                }
+                sourceState[src] = 'ok';
+                var eligible = supported;
+                if (eligible.some(function (x) { return !x.isRussian; })) {
+                    eligible = eligible.filter(function (x) { return !x.isRussian; });
+                }
+                if (preferDub && eligible.some(function (x) { return !x.isSubs; })) {
+                    eligible = eligible.filter(function (x) { return !x.isSubs; });
+                }
+                var maxOverall = eligible.reduce(function (m, x) { return Math.max(m, x.maxEpisode); }, 0);
+                var pool = eligible.filter(function (x) { return x.maxEpisode === maxOverall; });
+                if (!pool.length) pool = eligible;
+                // Pick up to 3 distinct candidate voices/players to inspect (saved voice first, then distinct players/URLs).
+                pool.sort(function (a, b) {
+                    return ((b.savedVoiceMatch ? 1 : 0) - (a.savedVoiceMatch ? 1 : 0)) ||
+                        ((a.isSubs ? 1 : 0) - (b.isSubs ? 1 : 0)) ||
+                        (a.voiceIndex - b.voiceIndex);
+                });
+                var seenUrls = {}, toProbe = [];
+                pool.forEach(function (cand) {
+                    if (toProbe.length >= 3) return;
+                    var u = cand.targetEp ? cand.targetEp.url : '';
+                    if (u && seenUrls[u]) return;
+                    if (u) seenUrls[u] = true;
+                    toProbe.push(cand);
+                });
+                var left = toProbe.length, probed = [];
+                toProbe.forEach(function (cand) {
+                    resolveProbeEpisode(src, cand.targetEp, chosenItem, job, function (streamUrl, height, info) {
+                        if (stopped || settled || closed) return;
+                        probed.push({
+                            source: src,
+                            orderIndex: orderIndex,
+                            results: resultsList,
+                            item: chosenItem,
+                            seasons: seasonsMap,
+                            season: seasonNum,
+                            voices: voicesList,
+                            voiceIndex: cand.voiceIndex,
+                            maxEpisode: cand.maxEpisode,
+                            hasTarget: cand.hasTarget,
+                            isSubs: cand.isSubs,
+                            isRussian: cand.isRussian,
+                            savedVoiceMatch: cand.savedVoiceMatch,
+                            height: height || 0,
+                            bandwidth: (info && info.bandwidth) || 0
+                        });
+                        if (--left === 0) {
+                            probed.sort(function (a, b) { return compareQualityCandidates(a, b, rankOpts); });
+                            ready.push(probed[0]);
+                            onJobFinished(job);
+                        }
+                    });
+                });
+            }
+
+            function loadVoicesForProbe(src, orderIndex, resultsList, chosenItem, job) {
+                if (stopped || settled || closed) return;
+                var scope = job.scope;
+                var wantedSeason = savedChoice.season;
+                function finishSeasons(seasonsMap, preferred) {
+                    var numbers = Object.keys(seasonsMap || {}).map(Number).sort(function (a, b) { return a - b; });
+                    if (!numbers.length) { sourceState[src] = 'empty'; return onJobFinished(job); }
+                    var s = numbers.indexOf(wantedSeason) >= 0 ? wantedSeason : (preferred && numbers.indexOf(preferred) >= 0 ? preferred : numbers[0]);
+                    evaluateVoices(src, orderIndex, resultsList, chosenItem, seasonsMap, s, seasonsMap[s], job);
+                }
+                function fail(state) {
+                    if (stopped || settled || closed) return;
+                    sourceState[src] = state || 'error';
+                    onJobFinished(job);
+                }
+                if (src === 'anitube') {
+                    fetchPlaylist(chosenItem.url, function (data) {
+                        if (stopped || settled || closed) return;
+                        if (!data || !data.success || !data.response) return fail('empty');
+                        var all = sources(data.response, chosenItem.url).filter(function (v) { return !/fenix|фенікс|феникс/i.test(v.player); });
+                        if (!all.length) return fail('empty');
+                        var list = all.map(function (variant) {
+                            var player = /ashdi/i.test(variant.player) ? 'Ashdi' : /moon/i.test(variant.player) ? 'Moon' : variant.player;
+                            return {label: voiceLabel(variant), player: player, episodes: variant.episodes,
+                                supported: player === 'Ashdi' || player === 'Moon' || variant.episodes.every(function (e) { return media(e.url); })};
+                        });
+                        evaluateVoices(src, orderIndex, resultsList, chosenItem, {}, 0, list, job);
+                    }, function () { fail('error'); }, scope);
+                } else if (src === 'anilibria') {
+                    anilibriaCall('/anime/releases/' + encodeURIComponent(chosenItem.ref.id), function (data) {
+                        if (stopped || settled || closed) return;
+                        var list = anilibriaVoices(data);
+                        if (!list.length) return fail('empty');
+                        evaluateVoices(src, orderIndex, resultsList, chosenItem, {}, 0, list, job);
+                    }, function () { fail('error'); }, scope);
+                } else if (src === 'animeon') {
+                    animeonLoadVoices(chosenItem.ref.id, function (data) {
+                        if (stopped || settled || closed) return;
+                        if (!data || !data.length) return fail('empty');
+                        evaluateVoices(src, orderIndex, resultsList, chosenItem, {}, 0, data, job);
+                    }, function () { fail('error'); }, scope);
+                } else if (src === 'uafix') {
+                    uafixGet('page', chosenItem.url, function (html) {
+                        if (stopped || settled || closed) return;
+                        var sMap = uafixSeasons(html, chosenItem.url);
+                        var numbers = Object.keys(sMap).map(Number).sort(function (a, b) { return a - b; });
+                        if (!numbers.length) {
+                            if (!uafixPlayer(html)) return fail('empty');
+                            sMap = {1: [{number: 0, url: chosenItem.url}]};
+                            numbers = [1];
+                        }
+                        var s = numbers.indexOf(wantedSeason) >= 0 ? wantedSeason : numbers[0];
+                        var plain = sMap[s];
+                        function buildUafix(found) {
+                            if (stopped || settled || closed) return;
+                            var made = ['voice', 'subs'].map(function (kind) {
+                                return {
+                                    label: kind === 'voice' ? 'Українська озвучка' : 'Українські субтитри',
+                                    episodes: plain.filter(function (episode) { var f = found && found[episode.url]; return !f || f[kind]; })
+                                        .map(function (episode) { return {title: episode.number ? 'Серія ' + episode.number : 'Фільм', url: episode.url, kind: kind}; })
+                                };
+                            }).filter(function (v) { return v.episodes.length; });
+                            if (!made.length) return fail('empty');
+                            evaluateVoices(src, orderIndex, resultsList, chosenItem, sMap, s, made, job);
+                        }
+                        if (plain.length < 2 || plain.length > UAFIX_PROBE_MAX) return buildUafix(null);
+                        uafixProbe(plain, buildUafix, scope, Math.min(1200, remainingBudget()));
+                    }, function () { fail('error'); }, scope);
+                } else if (src === 'uaserials') {
+                    uaserialGet('page', chosenItem.url, function (html) {
+                        if (stopped || settled || closed) return;
+                        var iframe = String(html).match(/<iframe\b[^>]*\b(?:data-src|src)=["'](https:\/\/hdvbua\.pro\/embed\/\d+\/[a-f\d]{6,64})["']/i);
+                        if (!iframe) return fail('empty');
+                        uaserialGet('player', iframe[1], function (playerHtml) {
+                            if (stopped || settled || closed) return;
+                            finishSeasons(uaserialPlaylist(playerHtml) || {});
+                        }, function () { fail('error'); }, scope);
+                    }, function () { fail('error'); }, scope);
+                } else if (src === 'eneyida' || src === 'klon' || src === 'bamboo') {
+                    dleGet(src, 'page', chosenItem.url, function (html) {
+                        if (stopped || settled || closed) return;
+                        if (src === 'bamboo') {
+                            var own = bambooSeasons(html);
+                            if (Object.keys(own.seasons).length) return finishSeasons(own.seasons);
+                            if (own.locked) return fail('empty');
+                        }
+                        var players = dlePlayers(html);
+                        if (!players.length) return fail('empty');
+                        (function tryPlayer(index) {
+                            if (stopped || settled || closed) return;
+                            var player = players[index];
+                            if (!player) return fail('empty');
+                            function next() { tryPlayer(index + 1); }
+                            function accept(found) {
+                                if (stopped || settled || closed) return;
+                                if (Object.keys(found || {}).length) return finishSeasons(found);
+                                next();
+                            }
+                            if (/^https:\/\/ashdi\.vip\//.test(player)) {
+                                ashdiHtml(player, function (page) {
+                                    if (stopped || settled || closed) return;
+                                    if (ashdiMissing(page)) return next();
+                                    var data = ashdiPlaylist(page);
+                                    var found = data.length ? playlistSeasons(data) : {1: [{label: 'Ashdi', episodes: [{title: /\/serial\//.test(player) ? 'Серія 1' : 'Фільм', url: player, subs: []}]}]};
+                                    accept(src === 'bamboo' ? bambooOwnVoices(found) : found);
+                                }, next, scope);
+                            } else {
+                                dleGet(src, 'player', player, function (page) { accept(hdvbSeasons(page)); }, next, scope);
+                            }
+                        })(0);
+                    }, function () { fail('error'); }, scope);
+                } else if (src === 'dorama') {
+                    doramaApi('/serials/' + encodeURIComponent(chosenItem.ref.slug), function (data) {
+                        if (stopped || settled || closed) return;
+                        if (!data || !data.serial || data.serial.slug !== chosenItem.ref.slug) return fail('empty');
+                        var id = data.serial.page_player;
+                        if (!/^[1-9]\d{0,7}$/.test(String(id))) return fail('empty');
+                        doramaPlayerPage({id: id, ep: 1}, function (html) {
+                            if (stopped || settled || closed) return;
+                            var sMap = doramaSeasons(html, id, true);
+                            doramaVerify(sMap, id, function () {
+                                if (stopped || settled || closed) return;
+                                finishSeasons(sMap);
+                            }, scope, Math.min(1200, remainingBudget()));
+                        }, function () { fail('error'); }, scope);
+                    }, function () { fail('error'); }, scope);
+                } else if (src === 'kodik') {
+                    var rowsList = ((chosenItem.ref && chosenItem.ref.rows) || []).slice(0, 6), pendingRows = rowsList.length, merged = {}, preferred = 0;
+                    if (!rowsList.length) return fail('empty');
+                    rowsList.forEach(function (row, idx) {
+                        kodikRequest('embed', {url: row.embedUrl}, function (html) {
+                            if (stopped || settled || closed) return;
+                            var parsed = kodikPageData(html, row.embedUrl);
+                            if (idx === 0 && parsed.selected) preferred = parsed.selected;
+                            Object.keys(parsed.seasons || {}).forEach(function (number) {
+                                var list = merged[number] = merged[number] || [];
+                                (parsed.seasons[number] || []).forEach(function (voice) {
+                                    var same = list.filter(function (old) { return old.label === voice.label; })[0];
+                                    if (!same) list.push(voice);
+                                    else if (voice.episodes.length > same.episodes.length) list[list.indexOf(same)] = voice;
+                                });
+                            });
+                            if (--pendingRows === 0) finishSeasons(merged, preferred);
+                        }, function () {
+                            if (stopped || settled || closed) return;
+                            if (--pendingRows === 0) finishSeasons(merged, preferred);
+                        }, scope);
+                    });
+                } else if (src === 'uafilms') {
+                    var tmdb = chosenItem.ref.tmdb;
+                    var sNums = uafilmsSeasonNumbers();
+                    var s = sNums.indexOf(wantedSeason) >= 0 ? wantedSeason : sNums[0];
+                    var listed = (movie.seasons || []).filter(function (x) { return x && Number(x.season_number) === s; })[0];
+                    var known = isTv && Math.max(0, Math.min(2000, Number(listed && listed.episode_count) || (tmdbCache[s] && tmdbCache[s].__count) || 0));
+                    var count = Math.max(1, known);
+                    job.cancelExtra = uafilmsSources(tmdb, isTv ? s : 0, 1, function (found) {
+                        if (stopped || settled || closed) return;
+                        if (!found || !found.length) return fail('empty');
+                        var sMap = {};
+                        sNums.forEach(function (n) { sMap[n] = []; });
+                        sMap[s] = found.map(function (variant) {
+                            var eps = [];
+                            for (var n = 1; n <= count; n++) {
+                                eps.push({title: isTv ? 'Серія ' + n : 'Фільм', url: 'uafilms:' + tmdb + ':' + s + ':' + n + ':' + variant.key,
+                                    ref: {season: isTv ? s : 0, episode: n, variant: variant.key, variantObj: variant}, subtitles: []});
+                            }
+                            return {label: variant.label, player: variant.player, episodes: eps};
+                        });
+                        evaluateVoices(src, orderIndex, resultsList, chosenItem, sMap, s, sMap[s], job);
+                    }, function () { fail('error'); });
+                } else {
+                    fail('empty');
+                }
+            }
+
+            function runSourceJob(src, orderIndex) {
+                var job = {source: src, orderIndex: orderIndex, scope: {requests: []}, done: false, cancelExtra: null};
+                jobs[orderIndex] = job;
+
+                if (src === 'uafilms') {
+                    if (!/^\d{1,10}$/.test(String(movie.id || '')) || uafilmsBlocked()) {
+                        sourceState[src] = 'empty';
+                        return onJobFinished(job);
+                    }
+                    var confirmed = /^uafilms:(\d{1,10})$/.exec(rememberedTitle(savedChoice, src).title || '');
+                    var tmdb = confirmed ? confirmed[1] : String(movie.id);
+                    var ufItem = {title: displayName() || 'UAFilms', url: 'uafilms:' + tmdb, note: 'UAFilms', ref: {tmdb: tmdb}};
+                    return loadVoicesForProbe(src, orderIndex, [ufItem], ufItem, job);
+                }
+
+                // AniTube exact remembered URL shortcut
+                var remembered = rememberedTitle(savedChoice, src);
+                if (src === 'anitube' && /^https:\/\/anitube\.in\.ua\/\d+-[^/?#]+\.html$/.test(remembered.title || '')) {
+                    var selected = {url: remembered.title, title: remembered.name || displayName(), matched: !!remembered.name && titleScore([remembered.name], fullNames(movie, []).map(nameWords).filter(function (n) { return n.length; })) > 0};
+                    return loadVoicesForProbe(src, orderIndex, [selected], selected, job);
+                }
+
+                var spec = sourceSearchSpec(src);
+                if (!spec) { sourceState[src] = 'empty'; return onJobFinished(job); }
+
+                var flat = [], names = [], pending = 0, queued = [], seen = {}, list = [], failures = 0, completed = false;
+                var year = parseInt(String(movie.release_date || movie.first_air_date || '').slice(0, 4), 10) || 0;
+                function addNames() {
+                    var tiers = nameTiers(movie, termsFor(sourceLanguage(src)), sourceLanguage(src)), batch = [];
+                    flat = tiers.reduce(function (all, tier) { return all.concat(tier); }, []);
+                    for (var i = 0; i < 4; i++) [tiers[0], tiers[1]].forEach(function (tier) { if (tier && tier[i] && batch.length < 5) batch.push(tier[i]); });
+                    if (batch.length < 2 && tiers[2] && tiers[2][0]) batch.push(tiers[2][0]);
+                    if (spec.words) batch = unique(batch.concat(batch.reduce(function (all, q) { return all.concat(nameWords(q).filter(function (w) { return w.length >= 5; })); }, []))).slice(0, 8);
+                    var remaining = (spec.words ? 8 : 5) - names.length;
+                    queued = unique(batch).filter(function (name) { return names.indexOf(name) < 0; }).slice(0, remaining);
+                    names = names.concat(queued);
+                }
+                function finishSearchJob() {
+                    if (completed || stopped || settled || closed) return;
+                    completed = true;
+                    var shown = displayName();
+                    list.forEach(function (r) {
+                        var parts = String(r.title || '').split(/\s+\/\s+/).map(function (part) { return part.trim(); }).filter(Boolean);
+                        if (parts.length < 2) return;
+                        r.names = unique((r.names || []).concat(parts));
+                        r.title = shortName(pickName(parts, shown));
+                    });
+                    var targets = fullNames(movie, allTerms()).map(nameWords).filter(function (n) { return n.length; });
+                    var exactNames = fullNames(movie, allTerms()).map(normalize).filter(Boolean);
+                    var scored = list.map(function (r) {
+                        var score = titleScore(r.names || [r.title], targets);
+                        if (r.sure) score = Math.max(score, 12);
+                        r.matched = score > 0;
+                        return {r: r, score: score};
+                    });
+                    if (src === 'dorama') {
+                        scored.forEach(function (entry) {
+                            if ((entry.r.names || [entry.r.title]).some(function (name) { var n = normalize(name); return n && exactNames.indexOf(n) >= 0; })) {
+                                entry.score = Math.max(entry.score, 12); entry.r.matched = true;
+                            }
+                        });
+                    }
+                    if (src === 'uaserials' && fullNames(movie, allTerms()).some(uaserialHasX)) {
+                        scored = scored.filter(function (entry) { return (entry.r.names || [entry.r.title]).some(uaserialHasX); });
+                    }
+                    if (spec.strict) scored = scored.filter(function (e) { return e.score > 0; });
+                    scored.sort(function (x, y) {
+                        return (y.score - x.score) || (Math.abs((parseInt(x.r.year, 10) || 0) - year) - Math.abs((parseInt(y.r.year, 10) || 0) - year));
+                    });
+                    if (!scored.length) {
+                        sourceState[src] = (names.length && failures === names.length) ? 'error' : 'empty';
+                        return onJobFinished(job);
+                    }
+                    var top = scored[0].score, next = scored[1] ? scored[1].score : 0;
+                    var clear = top >= 11 && next < top * 0.7;
+                    var auto = clear && (!spec.strict || scored.length === 1) && !spec.confirm;
+                    var unsure = !!spec.verify && top <= 0;
+                    var foundList = scored.map(function (e) { return e.r; });
+                    var confirm = (spec.strict && !auto) || unsure;
+                    var pick = auto && scored.length > 1 ? scored[0].r : null;
+                    assignSeasons(foundList);
+                    var wanted = remembered.title;
+                    var chosen = foundList.filter(function (r) { return r.url === wanted; })[0];
+                    if (!chosen && foundList.length === 1 && !confirm) chosen = foundList[0];
+                    if (!chosen && pick) chosen = pick;
+                    if (!chosen) {
+                        var exact = foundList.filter(function (r) { return flat.some(function (q) { return normalize(q) === normalize(r.title); }); });
+                        if (exact.length === 1) chosen = exact[0];
+                    }
+                    if (chosen) {
+                        loadVoicesForProbe(src, orderIndex, foundList, chosen, job);
+                    } else {
+                        ambiguous.push({source: src, orderIndex: orderIndex, results: foundList});
+                        onJobFinished(job);
+                    }
+                }
+                function finishWhenReady() {
+                    if (!pending && (src !== 'anitube' || !titleLookupsPending || (names.length && failures === names.length))) finishSearchJob();
+                }
+                function send() {
+                    if (completed || stopped || settled || closed) return;
+                    addNames();
+                    pending += queued.length;
+                    queued.forEach(function (query) {
+                        if (completed || stopped || settled || closed) return;
+                        spec.fetch(query, function (items) {
+                            if (completed || stopped || settled || closed) return;
+                            (items || []).forEach(function (r) { if (!seen[r.url]) { seen[r.url] = true; list.push(r); } });
+                            var exact = (items || []).filter(function (r) {
+                                var aliases = [r.title].concat(r.names || []).concat(String(r.title || '').split(/\s+\/\s+/));
+                                return aliases.some(function (name) { return normalize(name) === normalize(query); });
+                            });
+                            if (exact.length === 1) return finishSearchJob();
+                            pending--;
+                            finishWhenReady();
+                        }, function () {
+                            if (completed || stopped || settled || closed) return;
+                            failures++;
+                            pending--;
+                            finishWhenReady();
+                        }, job.scope);
+                    });
+                    if (!completed && !stopped && !settled && !closed) finishWhenReady();
+                }
+                refreshers.push(send);
+                send();
+            }
+
+            order.forEach(function (src, index) { runSourceJob(src, index); });
+        }
 
         // Picking another source starts the search again from the card's own names.
         this.switchSource = function (name) {
@@ -5228,6 +5867,25 @@
                 component: 'anitube',
                 param: {name: 'anitube_auto_source', type: 'trigger', 'default': true},
                 field: {name: 'Автоматично переходити до іншого джерела', description: 'Переходить до наступного дозволеного джерела після помилки або 5 секунд очікування на початку пошуку. Можна вибрати джерело вручну.'}
+            });
+            Lampa.SettingsApi.addParam({
+                component: 'anitube',
+                param: {name: 'anitube_best_quality_source', type: 'trigger', 'default': true},
+                field: {name: 'Автоматично обирати джерело з найкращою якістю', description: 'Паралельно перевіряє дозволені джерела (до 3 с) і одразу відкриває варіант із найсвіжішою серією та найвищою якістю відео.'}
+            });
+            Lampa.SettingsApi.addParam({
+                component: 'anitube',
+                param: {
+                    name: 'anitube_quality_voice_mode',
+                    type: 'select',
+                    values: {
+                        anime_quality: 'Для аніме — якість, для решти — озвучення',
+                        quality_first: 'Завжди найвища якість',
+                        dub_first: 'Завжди спершу озвучення'
+                    },
+                    'default': 'anime_quality'
+                },
+                field: {name: 'Пріоритет озвучення та якості', description: 'Визначає, чи може вища якість із субтитрами перебити нижчу якість із озвученням при автовиборі джерела.'}
             });
             Lampa.SettingsApi.addParam({
                 component: 'anitube',
