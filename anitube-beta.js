@@ -5,7 +5,7 @@
     var HOME = 'https://anitube.in.ua/';
     var API = 'https://anitube-lampa-proxy.netlify.app/.netlify/functions/anitube';
     var COMPONENT = 'anitube';
-    var VERSION = '2.0.39';
+    var VERSION = '2.0.40';
     var WATCHED_PERCENT = 85;
     var PLAYLIST_AHEAD = 15, PLAYLIST_BEHIND = 3, NEIGHBOUR_GRACE = 2000, SEARCH_BUDGET = 5000;
     // uafix needs one page request per episode, so their window around the chosen episode is smaller.
@@ -2776,8 +2776,8 @@
             return own === 'desc' || own === 'asc' ? own === 'desc' : caughtUp(voice, prebuilt);
         }
         // The player the owner picked by hand wins; otherwise the team's default. This is the variant a voice opens.
-        function voiceFor(label) {
-            var player = saved(key).player;
+        function voiceFor(label, preferredPlayer) {
+            var player = preferredPlayer !== undefined ? preferredPlayer : saved(key).player;
             var picked = !player ? -1 : voices.findIndex(function (v) { return v.label === label && v.player === player && v.supported !== false; });
             if (picked < 0) picked = preferredVoice(voices, label);
             return picked < 0 ? voices.findIndex(function (v) { return v.label === label; }) : picked;
@@ -2811,7 +2811,7 @@
         var source = forcedAnitube ? 'anitube' : sourceOrderFor(movie)[0] || '';
         object.aniSource = '';
         var cancelQualityProbe = null;
-        var qualityCache = {}, qualityBusy = 0, qualityQueue = [], streamMetadata = {}, streamWaiting = {}, qualityFocusTimer = null, collectionDirty = true;
+        var qualityCache = {}, qualityBusy = 0, qualityQueue = [], streamMetadata = {}, streamWaiting = {}, qualityFocusTimer = null, collectionDirty = true, watchedDirty = false, lastScrollRow = -1;
         var extraTerms = [], extraRu = '', lastQueries = [], openSeq = 0, seasonOrder = [];
         // Extra names for a source in its own language; scoring compares a result with every name the card has.
         function termsFor(lang) { return lang === 'ru' && extraRu ? [extraRu].concat(extraTerms) : extraTerms; }
@@ -2913,7 +2913,11 @@
                 Lampa.Controller.collectionSet(scroll.render());
             }
             Lampa.Controller.collectionFocus(el, scroll.render());
-            try { scroll.update(el && el._atJQ ? el._atJQ : $(el), true); } catch (e) {}
+            // Horizontal movement within a single-line chip row does not need a scroll reflow.
+            if (r !== lastScrollRow || rows[r].length > 8) {
+                lastScrollRow = r;
+                try { scroll.update(el && el._atJQ ? el._atJQ : $(el), true); } catch (e) {}
+            }
         }
         function chip(label, value, on, enter, dropdown) {
             var node = $('<div class="atp-chip selector' + (on ? ' atp-chip--on' : '') + '"><span class="atp-chip__l"></span><span class="atp-chip__v"></span></div>');
@@ -2926,7 +2930,14 @@
         }
         function addRow(nodes) {
             var row = $('<div class="atp__row"></div>');
-            nodes.forEach(function (node) { row.append(node); });
+            var r = rows.length;
+            nodes.forEach(function (node, c) {
+                node.on('hover:focus', function () {
+                    if (cur.r === r && cur.c === c) return;
+                    cur.r = r; cur.c = c;
+                });
+                row.append(node);
+            });
             body.append(row);
             rows.push(nodes.map(function (node) { return node[0]; }));
         }
@@ -3007,7 +3018,7 @@
 
         this.create = function () {
             html = $('<div class="atp"></div>');
-            scroll = new Lampa.Scroll({mask: true, over: true, step: 250});
+            scroll = new Lampa.Scroll({mask: false, over: true, step: 250});
             try { scroll.minus(); } catch (e) {}
             body = $('<div class="atp__body"></div>');
             scroll.append(body);
@@ -3035,6 +3046,7 @@
                     restoreNativePlayback(playbackOwner);
                     cleanPlayer(false);
                     entries.forEach(mirrorTimeline);
+                    watchedDirty = true;
                     if (refreshWatched) refreshWatched();
                     if (refreshEpisodes) refreshEpisodes();
                 };
@@ -3049,6 +3061,7 @@
                         if (!hit) return;
                         mirrorTimeline(hit);
                     }
+                    watchedDirty = true;
                     if (refreshWatched) refreshWatched();
                 };
                 Lampa.Timeline.listener.follow('update', timelineListener);
@@ -3129,6 +3142,8 @@
             body.empty();
             rows = [];
             collectionDirty = true;
+            lastScrollRow = -1;
+            watchedDirty = false;
             var voice = voices[voiceIndex];
             var prebuilt = !message && item && voice && voice.episodes && voice.episodes.length ? buildVoiceEntries(voice) : null;
             if (voice && voice.episodes && voice.episodes.length) sourceState[source] = 'ok';
@@ -3178,20 +3193,21 @@
                 voiceColumn = first.length;
                 first.push(chip('Озвучення', voice.label, false, function () {
                     if (labels.length < 2) return Lampa.Noty.show('Для цього тайтлу лише один варіант озвучення');
-                                        Lampa.Select.show({
+                    var savedPlayer = saved(key).player || '';
+                    Lampa.Select.show({
                         title: 'Озвучення / субтитри',
-                        items: voices.filter(function (v, index) { return voices.findIndex(function (x) { return x.label === v.label; }) === index; }).map(function (v) {
-                            var opens = voiceFor(v.label);
+                        items: labels.map(function (v) {
+                            var opens = voiceFor(v.label, savedPlayer);
                             return {title: v.label, subtitle: countNote(voices[opens]) + voiceSubtitleNote(voices[opens]).replace(/^ · /, countNote(voices[opens]) ? ' · ' : ''), selected: v.label === voice.label, index: opens};
                         }),
                         onBack: function () { Lampa.Controller.toggle('content'); },
                         onSelect: function (picked) {
                             playbackMessage = '';
                             voiceIndex = picked.index;
-                            remember(key, {voice: voices[voiceIndex].label, player: saved(key).player || ''});
-                            Lampa.Controller.toggle('content');
+                            remember(key, {voice: voices[voiceIndex].label, player: savedPlayer});
+                            cur.r = 0; cur.c = voiceColumn;
                             self.draw();
-                            focusAt(0, voiceColumn);
+                            Lampa.Controller.toggle('content');
                         }
                     });
                 }, true));
@@ -3206,7 +3222,9 @@
                             playbackMessage = '';
                             voiceIndex = picked.index;
                             remember(key, {voice: voices[voiceIndex].label, player: voices[voiceIndex].player});
-                            Lampa.Controller.toggle('content'); self.draw(); focusAt(0, playerColumn);
+                            cur.r = 0; cur.c = playerColumn;
+                            self.draw();
+                            Lampa.Controller.toggle('content');
                         }
                     });
                 }, true));
@@ -3326,6 +3344,7 @@
             var firstRow = rows.length, number = tmdbSeason(), episodeCards = [], watchedCards = [];
             function syncWatchedUI() {
                 if (closed || current !== token || !item) return;
+                watchedDirty = false;
                 var hctx = episodeHashContext();
                 entries.forEach(function (entry) {
                     var tl = episodeTimeline(entry.sourceEpisode, entry.info, hctx);
@@ -5184,9 +5203,10 @@
             try { Lampa.Background.immediately(Lampa.Utils.cardImgBackgroundBlur ? Lampa.Utils.cardImgBackgroundBlur(movie) : Lampa.Utils.cardImgBackground(movie)); } catch (e) {}
             Lampa.Controller.add('content', {
                 toggle: function () {
-                    if (refreshWatched) refreshWatched();
+                    if (watchedDirty && refreshWatched) refreshWatched();
                     if (refreshEpisodes) refreshEpisodes();
                     collectionDirty = false;
+                    lastScrollRow = -1;
                     Lampa.Controller.collectionSet(scroll.render());
                     if (rows.length) focusAt(cur.r, cur.c, true);
                 },
@@ -5511,6 +5531,8 @@
             if (poster) {
                 var img = item.find('.notice__img img')[0];
                 if (img) {
+                    img.loading = 'lazy';
+                    img.decoding = 'async';
                     img.onload = function () { item.addClass('image--loaded'); };
                     img.onerror = function () { img.src = './img/img_broken.svg'; };
                     img.src = /^https?:/.test(poster) ? poster : Lampa.TMDB.image('t/p/w300' + (poster.charAt(0) === '/' ? '' : '/') + poster);
@@ -5862,14 +5884,14 @@
             '.anitube-player .player-panel__next-episode-name,.anitube-player .player-info__error,.anitube-player .value--stat{display:none!important}' +
             '.atp__head{margin-bottom:1em}.atp__title{font-size:2.4em;font-weight:800;line-height:1.1}.atp__meta{margin-top:.35em;opacity:.65;font-size:1.15em}' +
             '.atp__row{display:flex;flex-wrap:wrap;margin-bottom:.4em}' +
-            '.atp-chip{display:flex;align-items:center;padding:.6em 1.2em;margin:0 .7em .7em 0;border-radius:2em;background:rgba(255,255,255,.1);font-size:1.15em;font-weight:600;transition:background .12s ease,color .12s ease,transform .12s ease}' +
+            '.atp-chip{display:flex;align-items:center;padding:.6em 1.2em;margin:0 .7em .7em 0;border-radius:2em;background:rgba(255,255,255,.1);font-size:1.15em;font-weight:600;contain:layout style paint}' +
             '.atp-chip--sort svg{display:block;width:2em;height:1.3em}.atp-chip--sort .atp-chip__v{display:none}' +
             '.atp-chip__l{white-space:nowrap}' +
             '.atp-chip__v{display:inline-flex;align-items:center;margin-left:.55em;opacity:.7;font-weight:500;max-width:16em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
             '.atp-icon{display:inline-block;flex-shrink:0;width:.85em;height:.85em;vertical-align:middle}.atp-chip__v .atp-icon{margin-left:.45em}.atp-ep__st .atp-icon{margin-right:.4em}' +
             '.atp-chip__l .atp-icon{width:1em;height:1em;margin-right:.45em}' +
             '.atp-chip--on{background:#1F6FEB;color:#fff}.atp-chip--on .atp-chip__v{opacity:.9}' +
-            '.atp-chip.focus{background:#fff;color:#0b0d12;transform:scale(1.03)}.atp-chip.focus .atp-chip__v{opacity:.75}' +
+            '.atp-chip.focus{background:#fff;color:#0b0d12}.atp-chip.focus .atp-chip__v{opacity:.75}' +
             '.atp-playback-status{padding:.5em 0;font-size:1.1em;color:#f0cd8c}.atp-playback-status:empty{display:none}' +
             '.atp__list{margin-top:.8em}.atp__note{opacity:.75;font-size:1.15em;padding:.8em 0}' +
             '.atp-ep{display:flex;align-items:stretch;padding:.7em;margin-bottom:.7em;border-radius:1em;background:rgba(255,255,255,.06);border:2px solid transparent;contain:layout style paint}' +
@@ -5923,7 +5945,7 @@
                 {title: 'Зайву зірочку на не-аніме картках', subtitle: 'Кнопка стеження не захаращує картки фільмів і звичайних серіалів.'},
                 {title: 'Дублювання коду та витоки пам’яті', subtitle: 'Обмежено кеш DoramaUA та історію виборів, прибрано від’єднані DOM-вузли й конфлікт Manifest.plugins.'},
                 {title: 'ЗМІНЕНО', separator: true},
-                {title: 'Оптимізовано гортання списку серій', subtitle: 'Прибрано зайве пересканування колекції та переходи карток на кожному кроці, перевірку якості відкладено до зупинки.'},
+                {title: 'Оптимізовано верхнє меню й гортання списку серій', subtitle: 'Прибрано зайві пересканування, переходи, скрол-рефлоу по чипах, маску скролу та повторні хеші; перевірку якості відкладено до зупинки.'},
                 {title: 'Поріг «Переглянуто» знижено до 85%', subtitle: 'Серія аніме, зупинена на титрах, тепер надійно позначається переглянутою.'},
                 {title: 'Виправлено парсер серій і сезонів', subtitle: 'Розпізнаються російські «1 серия», «[ТВ-2]», субдомени CDN Ashdi/zetvideo та рік на UAflix.'},
                 {title: 'Оновлено візуал карток і мобільну верстку', subtitle: 'Стилізовано дату серій, контраст фокусу, бейджі якості, обрізку довгих чипів та заглушки кадрів.'},
