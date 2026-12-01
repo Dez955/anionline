@@ -5,7 +5,7 @@
     var HOME = 'https://anitube.in.ua/';
     var API = 'https://anitube-lampa-proxy.netlify.app/.netlify/functions/anitube';
     var COMPONENT = 'anitube';
-    var VERSION = '2.0.38';
+    var VERSION = '2.0.39';
     var WATCHED_PERCENT = 85;
     var PLAYLIST_AHEAD = 15, PLAYLIST_BEHIND = 3, NEIGHBOUR_GRACE = 2000, SEARCH_BUDGET = 5000;
     // uafix needs one page request per episode, so their window around the chosen episode is smaller.
@@ -2641,29 +2641,32 @@
         var descending = false;
 
         function saved(key) { var all = Lampa.Storage.get('anitube_choice', '{}'); return (all && all[key]) || {}; }
-        function episodeHashes(episode, info) {
+        function episodeHashContext() {
+            var origs = unique([movie.original_title, movie.original_name].filter(Boolean));
+            if (!origs.length) origs = unique([movie.title, movie.name].filter(Boolean));
+            var s = isTv ? (tmdbSeason() || (isMultiSeason(source) ? season : 0) || (results.length <= 1 ? 1 : 0)) : 0;
+            return {origs: origs, season: s, suffix: isMultiSeason(source) ? '#s' + season : '', matched: !!(item && item.matched !== false), url: item ? item.url : ''};
+        }
+        function episodeHashes(episode, info, hashCtx) {
             if (!item) return [];
-            var suffix = isMultiSeason(source) ? '#s' + season : '';
-            var legacy = Lampa.Utils.hash(item.url + suffix + ':' + (info.number || info.original));
+            var hctx = hashCtx || episodeHashContext();
+            var legacy = Lampa.Utils.hash(hctx.url + hctx.suffix + ':' + (info.number || info.original));
             var list = [];
             function add(h) { if (h && list.indexOf(h) < 0) list.push(h); }
-            if (item && item.matched !== false) {
-                var origs = unique([movie.original_title, movie.original_name].filter(Boolean));
-                if (!origs.length) origs = unique([movie.title, movie.name].filter(Boolean));
+            if (hctx.matched) {
                 if (isTv) {
-                    var s = tmdbSeason() || (isMultiSeason(source) ? season : 0) || (results.length <= 1 ? 1 : 0);
-                    if (s > 0 && info.number > 0) {
-                        origs.forEach(function (orig) { add(Lampa.Utils.hash([s, s > 10 ? ':' : '', info.number, orig].join(''))); });
-                        if (movie.id) add(Lampa.Utils.hash('anitube:card:' + movie.id + ':s' + s + ':e' + info.number));
+                    if (hctx.season > 0 && info.number > 0) {
+                        hctx.origs.forEach(function (orig) { add(Lampa.Utils.hash([hctx.season, hctx.season > 10 ? ':' : '', info.number, orig].join(''))); });
+                        if (movie.id) add(Lampa.Utils.hash('anitube:card:' + movie.id + ':s' + hctx.season + ':e' + info.number));
                     }
                 } else {
-                    origs.forEach(function (orig) { add(Lampa.Utils.hash(orig)); });
+                    hctx.origs.forEach(function (orig) { add(Lampa.Utils.hash(orig)); });
                     if (movie.id) add(Lampa.Utils.hash('anitube:card:' + movie.id + ':movie'));
                 }
             }
             add(legacy);
             if (info.number && info.original && String(info.number) !== info.original) {
-                add(Lampa.Utils.hash(item.url + suffix + ':' + info.original));
+                add(Lampa.Utils.hash(hctx.url + hctx.suffix + ':' + info.original));
             }
             return list;
         }
@@ -2675,8 +2678,8 @@
             return view && typeof view === 'object' ? view : {percent: 0, time: 0, duration: 0, hash: hash};
         }
         // Combines Lampa's standard episode hash (shared across sources & plugins) with legacy URL/raw-title hashes so old watched marks stay intact.
-        function episodeTimeline(episode, info) {
-            var hashes = episodeHashes(episode, info);
+        function episodeTimeline(episode, info, hashCtx) {
+            var hashes = episodeHashes(episode, info, hashCtx);
             var primary = readTimeline(hashes[0]);
             var best = primary;
             for (var i = 1; i < hashes.length; i++) {
@@ -2733,21 +2736,44 @@
             entry.timelineHashes = refreshed.hashes;
         }
         // True when at most two numbered episodes are left after the last one this viewer started.
-        function caughtUp(voice) {
+        function buildVoiceEntries(voice) {
+            if (!item || !voice) return [];
+            var hctx = episodeHashContext();
+            var built = voice.episodes.map(function (episode) {
+                var info = episodeInfo(episode.title, item.title);
+                var tl = episodeTimeline(episode, info, hctx);
+                var entry = {url: episode.url, ref: episode.ref, kind: episode.kind, wantSubtitles: episode.subtitles, subtitles: episode.subs, quality: episode.quality || 0, supported: voice.supported !== false, player: voice.player || '', info: info, title: info.label, sourceEpisode: episode, timeline: tl.view, timelineHashes: tl.hashes};
+                if (episode.stream) entry.stream = episode.stream;
+                if (episode.streamInfo) { entry.streamInfo = episode.streamInfo; entry.streamInfoUrl = episode.streamInfoUrl || episode.stream || episode.url; }
+                return entry;
+            });
+            return episodeOrder(built, false).map(function (index) { return built[index]; });
+        }
+        function caughtUp(voice, prebuilt) {
             if (!item || !voice) return false;
             var numbers = [], last = 0;
-            voice.episodes.forEach(function (episode) {
-                var info = episodeInfo(episode.title, item.title);
-                if (!info.number) return;
-                numbers.push(info.number);
-                var view = episodeTimeline(episode, info).view;
-                if (view && view.percent > 0 && info.number > last) last = info.number;
-            });
+            if (prebuilt) {
+                prebuilt.forEach(function (entry) {
+                    var num = entry.info && entry.info.number;
+                    if (!num) return;
+                    numbers.push(num);
+                    if (entry.timeline && entry.timeline.percent > 0 && num > last) last = num;
+                });
+            } else {
+                var hctx = episodeHashContext();
+                voice.episodes.forEach(function (episode) {
+                    var info = episodeInfo(episode.title, item.title);
+                    if (!info.number) return;
+                    numbers.push(info.number);
+                    var view = episodeTimeline(episode, info, hctx).view;
+                    if (view && view.percent > 0 && info.number > last) last = info.number;
+                });
+            }
             return last > 0 && numbers.filter(function (n) { return n > last; }).length <= 2;
         }
-        function orderFor(voice) {
+        function orderFor(voice, prebuilt) {
             var own = saved(key).order;
-            return own === 'desc' || own === 'asc' ? own === 'desc' : caughtUp(voice);
+            return own === 'desc' || own === 'asc' ? own === 'desc' : caughtUp(voice, prebuilt);
         }
         // The player the owner picked by hand wins; otherwise the team's default. This is the variant a voice opens.
         function voiceFor(label) {
@@ -2785,7 +2811,7 @@
         var source = forcedAnitube ? 'anitube' : sourceOrderFor(movie)[0] || '';
         object.aniSource = '';
         var cancelQualityProbe = null;
-        var qualityCache = {}, qualityBusy = 0, qualityQueue = [], streamMetadata = {}, streamWaiting = {};
+        var qualityCache = {}, qualityBusy = 0, qualityQueue = [], streamMetadata = {}, streamWaiting = {}, qualityFocusTimer = null, collectionDirty = true;
         var extraTerms = [], extraRu = '', lastQueries = [], openSeq = 0, seasonOrder = [];
         // Extra names for a source in its own language; scoring compares a result with every name the card has.
         function termsFor(lang) { return lang === 'ru' && extraRu ? [extraRu].concat(extraTerms) : extraTerms; }
@@ -2820,6 +2846,9 @@
             openSeq++;
             playSeq++;
             launching = false;
+            clearTimeout(qualityFocusTimer);
+            qualityFocusTimer = null;
+            qualityQueue.length = 0;
             stopAttempt();
             refreshEpisodes = null;
             if (cancelQualityProbe) { cancelQualityProbe(); cancelQualityProbe = null; }
@@ -2858,17 +2887,33 @@
             self.search();
         }
 
-        function focusAt(r, c) {
+        function scheduleQuality(entry, update, tok, immediate) {
+            clearTimeout(qualityFocusTimer);
+            qualityFocusTimer = null;
+            if (!entry || source === 'uafilms') return;
+            if (immediate || entry.quality || qualityCache[entry.url]) {
+                self.inspectQuality(entry, update, tok);
+                return;
+            }
+            qualityFocusTimer = setTimeout(function () {
+                qualityFocusTimer = null;
+                if (!closed && tok === token) self.inspectQuality(entry, update, tok);
+            }, 280);
+        }
+        function focusAt(r, c, immediate) {
             if (!rows.length) return;
             r = Math.max(0, Math.min(rows.length - 1, r));
             c = Math.max(0, Math.min(rows[r].length - 1, c));
             cur.r = r; cur.c = c;
             var el = rows[r][c];
-            if (el && el.atEntry && source !== 'uafilms') self.inspectQuality(el.atEntry, el.atQuality, token);
-            // The set of focusable elements is remembered once by Lampa, and the list is redrawn, so read it again before focusing.
-            Lampa.Controller.collectionSet(scroll.render());
+            scheduleQuality(el && el.atEntry, el && el.atQuality, token, immediate);
+            // Re-read Lampa's focusable collection only when the list DOM actually changed.
+            if (collectionDirty) {
+                collectionDirty = false;
+                Lampa.Controller.collectionSet(scroll.render());
+            }
             Lampa.Controller.collectionFocus(el, scroll.render());
-            try { scroll.update($(el), true); } catch (e) {}
+            try { scroll.update(el && el._atJQ ? el._atJQ : $(el), true); } catch (e) {}
         }
         function chip(label, value, on, enter, dropdown) {
             var node = $('<div class="atp-chip selector' + (on ? ' atp-chip--on' : '') + '"><span class="atp-chip__l"></span><span class="atp-chip__v"></span></div>');
@@ -2876,6 +2921,7 @@
             node.find('.atp-chip__v').text(value || '');
             if (dropdown) node.find('.atp-chip__v').append(CHEVRON);
             node.on('hover:enter', enter);
+            if (node[0]) node[0]._atJQ = node;
             return node;
         }
         function addRow(nodes) {
@@ -3076,10 +3122,15 @@
         this.draw = function (message, loadingSkeleton) {
             if (closed) return;
             var current = ++token;
+            clearTimeout(qualityFocusTimer);
+            qualityFocusTimer = null;
+            qualityQueue.length = 0;
             refreshWatched = null;
             body.empty();
             rows = [];
+            collectionDirty = true;
             var voice = voices[voiceIndex];
+            var prebuilt = !message && item && voice && voice.episodes && voice.episodes.length ? buildVoiceEntries(voice) : null;
             if (voice && voice.episodes && voice.episodes.length) sourceState[source] = 'ok';
             var head = $('<div class="atp__head"><div class="atp__title"></div><div class="atp__meta"></div></div>');
             head.find('.atp__title').text(item ? item.title : (movie.title || movie.name || 'ДубльUA'));
@@ -3175,7 +3226,7 @@
             }
             if (voice && voice.episodes.length > 1) {
                 var orderColumn = first.length;
-                descending = orderFor(voice);
+                descending = orderFor(voice, prebuilt);
                 var orderButton = chip('', '', descending, function () {
                     descending = !descending;
                     remember(key, {order: descending ? 'desc' : 'asc'});
@@ -3247,27 +3298,20 @@
                     node.find('.atp-ep__name').text(result.title);
                     node.find('.atp-ep__meta').text(result.note || 'Обери тайтл');
                     node.on('hover:enter', function () { self.openTitle(result); });
+                    if (node[0]) node[0]._atJQ = node;
                     body.append(node);
                     rows.push([node[0]]);
                 });
                 return;
             }
-            this.episodes(current, voice);
+            this.episodes(current, voice, prebuilt);
         };
 
         var PLAY_PH = '<svg class="atp-ep__ph" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="rgba(255,255,255,.12)"></circle><path d="M9.6 7.8v8.4l7-4.2z" fill="rgba(255,255,255,.55)"></path></svg>';
-        this.episodes = function (current, voice) {
+        this.episodes = function (current, voice, prebuilt) {
             if (!voice) return;
-            descending = orderFor(voice);
-            entries = voice.episodes.map(function (episode) {
-                var info = episodeInfo(episode.title, item.title);
-                var tl = episodeTimeline(episode, info);
-                var entry = {url: episode.url, ref: episode.ref, kind: episode.kind, wantSubtitles: episode.subtitles, subtitles: episode.subs, quality: episode.quality || 0, supported: voice.supported !== false, player: voice.player || '', info: info, title: info.label, sourceEpisode: episode, timeline: tl.view, timelineHashes: tl.hashes};
-                if (episode.stream) entry.stream = episode.stream;
-                if (episode.streamInfo) { entry.streamInfo = episode.streamInfo; entry.streamInfoUrl = episode.streamInfoUrl || episode.stream || episode.url; }
-                return entry;
-            });
-            entries = episodeOrder(entries, false).map(function (index) { return entries[index]; });
+            entries = prebuilt || buildVoiceEntries(voice);
+            if (!(voice.episodes.length > 1)) descending = orderFor(voice, entries);
             var displayOrder = episodeOrder(entries, descending);
             function computeTarget() {
                 var lastWatched = -1;
@@ -3282,8 +3326,9 @@
             var firstRow = rows.length, number = tmdbSeason(), episodeCards = [], watchedCards = [];
             function syncWatchedUI() {
                 if (closed || current !== token || !item) return;
+                var hctx = episodeHashContext();
                 entries.forEach(function (entry) {
-                    var tl = episodeTimeline(entry.sourceEpisode, entry.info);
+                    var tl = episodeTimeline(entry.sourceEpisode, entry.info, hctx);
                     entry.timeline = tl.view;
                     entry.timelineHashes = tl.hashes;
                 });
@@ -3326,29 +3371,43 @@
                 if (closed || current !== token) return;
                 list.empty();
                 watchedCards = [];
+                episodeCards = [];
+                rows.length = firstRow;
+                var frag = (typeof document !== 'undefined' && document.createDocumentFragment && list[0] && list[0].appendChild) ? document.createDocumentFragment() : null;
+                var metaText = [voice.label, voice.player && voice.label.indexOf(voice.player) < 0 ? voice.player : '', voice.supported === false ? 'Плеєр не підтримується' : ''].filter(Boolean).join(' · ');
                 displayOrder.forEach(function (index, displayIndex) {
                     var entry = entries[index];
                     var node = $('<div class="atp-ep selector"><div class="atp-ep__img">' + PLAY_PH + '<div class="atp-ep__num"></div></div><div class="atp-ep__body"><div class="atp-ep__name"></div><div class="atp-ep__meta"></div><div class="atp-ep__date"></div><div class="atp-ep__descr"></div></div></div>');
-                    var picture, name = entry.info.label;
+                    var imgBox = node.find('.atp-ep__img'), titleEl = node.find('.atp-ep__name'), dateEl = node.find('.atp-ep__date'), descrEl = node.find('.atp-ep__descr');
+                    var imgEl = null, barEl = null, stEl = null, picture = '', name = entry.info.label;
+                    var shownName = '', shownQuality = -1, lastPercent = -1, lastTarget = false, lastClock = '';
                     function showQuality(height) {
-                        var titleEl = node.find('.atp-ep__name');
+                        var q = height || 0;
+                        if (shownName === name && shownQuality === q) return;
+                        shownName = name; shownQuality = q;
                         titleEl.text(name);
-                        if (height) {
-                            titleEl.append($('<span class="atp-q"></span>').text(' ' + height + 'p'));
+                        if (q) {
+                            titleEl.append($('<span class="atp-q"></span>').text(' ' + q + 'p'));
                         }
                     }
                     function paintWatched() {
                         var percent = Math.min(100, (entry.timeline && entry.timeline.percent) || 0);
-                        var imgBox = node.find('.atp-ep__img');
-                        var oldBar = imgBox.find('.atp-ep__bar');
-                        if (oldBar.length && oldBar.remove) oldBar.remove();
-                        if (percent > 0 && percent < WATCHED_PERCENT) imgBox.append('<div class="atp-ep__bar"><i style="width:' + percent + '%"></i></div>');
-                        var oldSt = node.find('.atp-ep__st');
-                        if (oldSt.length && oldSt.remove) oldSt.remove();
-                        if (percent >= WATCHED_PERCENT) node.append($('<div class="atp-ep__st atp-ep__st--ok"></div>').append(CHECK).append('<span>Переглянуто</span>'));
-                        else if (index === target && percent > 0) {
-                            var clock = entry.timeline.time > 0 ? ' · ' + formatClock(entry.timeline.time) : '';
-                            node.append($('<div class="atp-ep__st atp-ep__st--go"></div>').text('Продовжити' + clock));
+                        var isTarget = index === target;
+                        var clock = (!isTarget || percent <= 0 || percent >= WATCHED_PERCENT) ? '' : (entry.timeline.time > 0 ? ' · ' + formatClock(entry.timeline.time) : '');
+                        if (percent === lastPercent && isTarget === lastTarget && clock === lastClock) return;
+                        lastPercent = percent; lastTarget = isTarget; lastClock = clock;
+                        if (barEl && barEl.remove) { barEl.remove(); barEl = null; }
+                        if (percent > 0 && percent < WATCHED_PERCENT) {
+                            barEl = $('<div class="atp-ep__bar"><i style="width:' + percent + '%"></i></div>');
+                            imgBox.append(barEl);
+                        }
+                        if (stEl && stEl.remove) { stEl.remove(); stEl = null; }
+                        if (percent >= WATCHED_PERCENT) {
+                            stEl = $('<div class="atp-ep__st atp-ep__st--ok"></div>').append(CHECK).append('<span>Переглянуто</span>');
+                            node.append(stEl);
+                        } else if (isTarget && percent > 0) {
+                            stEl = $('<div class="atp-ep__st atp-ep__st--go"></div>').text('Продовжити' + clock);
+                            node.append(stEl);
                         }
                     }
                     watchedCards.push(paintWatched);
@@ -3356,33 +3415,47 @@
                         var t = data[entry.info.number] || {};
                         var still = t.still_path || movie.backdrop_path || movie.poster_path;
                         if (still && picture !== still) {
-                            var img = node.find('.atp-ep__img img');
-                            if (!img.length) { img = $('<img loading="lazy">'); node.find('.atp-ep__img').append(img); }
-                            img.attr('src', Lampa.TMDB.image('t/p/w300' + still));
-                            node.find('.atp-ep__img').addClass('atp-ep__img--has');
+                            if (!imgEl) { imgEl = $('<img loading="lazy" decoding="async">'); imgBox.append(imgEl); }
+                            imgEl.attr('src', Lampa.TMDB.image('t/p/w300' + still));
+                            imgBox.addClass('atp-ep__img--has');
                             picture = still;
                         }
                         var own = t.name && normalize(t.name) !== normalize(item.title) && !/^\s*(серія|серия|епізод|эпизод|episode)\s*\d+\s*$/i.test(t.name);
                         entry.title = name = own ? entry.info.label + ' · ' + t.name : entry.info.label;
                         showQuality(entry.quality);
-                        node.find('.atp-ep__date').text([episodeDate(t.air_date), t.runtime ? t.runtime + ' хв' : ''].filter(Boolean).join(' · '));
-                        node.find('.atp-ep__descr').text(t.overview || '');
+                        dateEl.text([episodeDate(t.air_date), t.runtime ? t.runtime + ' хв' : ''].filter(Boolean).join(' · '));
+                        descrEl.text(t.overview || '');
                     });
                     node.find('.atp-ep__num').text(entry.info.number || '');
-                    node.find('.atp-ep__meta').text([voice.label, voice.player && voice.label.indexOf(voice.player) < 0 ? voice.player : '', voice.supported === false ? 'Плеєр не підтримується' : ''].filter(Boolean).join(' · '));
-                    node[0].atEntry = entry; node[0].atQuality = showQuality;
+                    node.find('.atp-ep__meta').text(metaText);
+                    if (node[0]) {
+                        node[0]._atJQ = node;
+                        node[0].atEntry = entry;
+                        node[0].atQuality = showQuality;
+                    }
                     if (displayIndex < 8 && media(entry.url)) self.inspectQuality(entry, showQuality, current);
                     paintWatched();
                     node.on('hover:enter', function () { self.play(index); });
                     node.on('hover:long', function () { watchedMenu(index); });
-                    list.append(node);
+                    node.on('hover:focus', function () {
+                        var r = firstRow + displayIndex;
+                        if (cur.r === r && cur.c === 0) return;
+                        cur.r = r; cur.c = 0;
+                        scheduleQuality(entry, showQuality, current, false);
+                    });
+                    if (frag) frag.appendChild(node[0]); else list.append(node);
                     rows.push([node[0]]);
                 });
                 decorate(tm);
+                if (frag) list[0].appendChild(frag);
+                collectionDirty = true;
                 try { Lampa.Layer.update(); } catch (e) {}
                 if (self.focusEpisode) {
                     self.focusEpisode = false;
-                    if (!menuOpen()) focusAt(firstRow + (descending ? 0 : Math.max(0, displayOrder.indexOf(target))), 0);
+                    if (!menuOpen()) focusAt(firstRow + (descending ? 0 : Math.max(0, displayOrder.indexOf(target))), 0, true);
+                } else if (active() && !menuOpen()) {
+                    collectionDirty = false;
+                    Lampa.Controller.collectionSet(scroll.render());
                 }
             }
             if (source === 'uafilms') {
@@ -3456,7 +3529,7 @@
                         if (info && !info.height && entry.quality) info = {height: entry.quality, bandwidth: 0};
                         if (info) qualityCache[entry.url] = info;
                         entry.quality = info ? info.height : 0;
-                        if (!closed && job.current === token && job.update) job.update(entry.quality);
+                        if (!closed && job.current === token && job.update && entry.quality > 0) job.update(entry.quality);
                         qualityBusy--; pumpQuality();
                     }
                     self.resolve(entry, function (url) {
@@ -5113,13 +5186,14 @@
                 toggle: function () {
                     if (refreshWatched) refreshWatched();
                     if (refreshEpisodes) refreshEpisodes();
+                    collectionDirty = false;
                     Lampa.Controller.collectionSet(scroll.render());
-                    if (rows.length) focusAt(cur.r, cur.c);
+                    if (rows.length) focusAt(cur.r, cur.c, true);
                 },
-                up: function () { if (cur.r <= 0) Lampa.Controller.toggle('head'); else focusAt(cur.r - 1, rows[cur.r - 1].length > cur.c ? cur.c : 0); },
-                down: function () { if (cur.r < rows.length - 1) focusAt(cur.r + 1, 0); },
-                left: function () { if (cur.c > 0) focusAt(cur.r, cur.c - 1); else Lampa.Controller.toggle('menu'); },
-                right: function () { if (rows[cur.r] && cur.c < rows[cur.r].length - 1) focusAt(cur.r, cur.c + 1); },
+                up: function () { if (cur.r <= 0) Lampa.Controller.toggle('head'); else focusAt(cur.r - 1, rows[cur.r - 1].length > cur.c ? cur.c : 0, false); },
+                down: function () { if (cur.r < rows.length - 1) focusAt(cur.r + 1, 0, false); },
+                left: function () { if (cur.c > 0) focusAt(cur.r, cur.c - 1, false); else Lampa.Controller.toggle('menu'); },
+                right: function () { if (rows[cur.r] && cur.c < rows[cur.r].length - 1) focusAt(cur.r, cur.c + 1, false); },
                 enter: function () { var el = rows[cur.r] && rows[cur.r][cur.c]; if (el) $(el).trigger('hover:enter'); },
                 long: function () { var el = rows[cur.r] && rows[cur.r][cur.c]; if (el) $(el).trigger('hover:long'); },
                 back: this.back
@@ -5798,7 +5872,7 @@
             '.atp-chip.focus{background:#fff;color:#0b0d12;transform:scale(1.03)}.atp-chip.focus .atp-chip__v{opacity:.75}' +
             '.atp-playback-status{padding:.5em 0;font-size:1.1em;color:#f0cd8c}.atp-playback-status:empty{display:none}' +
             '.atp__list{margin-top:.8em}.atp__note{opacity:.75;font-size:1.15em;padding:.8em 0}' +
-            '.atp-ep{display:flex;align-items:stretch;padding:.7em;margin-bottom:.7em;border-radius:1em;background:rgba(255,255,255,.06);border:2px solid transparent;transition:background .12s ease,color .12s ease,transform .12s ease,border-color .12s ease}' +
+            '.atp-ep{display:flex;align-items:stretch;padding:.7em;margin-bottom:.7em;border-radius:1em;background:rgba(255,255,255,.06);border:2px solid transparent;contain:layout style paint}' +
             '.atp-ep__img{position:relative;flex:0 0 13em;height:7.4em;margin-right:1.2em;border-radius:.7em;overflow:hidden;background:linear-gradient(135deg,#1c2230,#10131b)}' +
             '.atp-ep__img img{position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block}' +
             '.atp-ep__ph{position:absolute;left:50%;top:50%;width:2.8em;height:2.8em;margin:-1.4em 0 0 -1.4em;opacity:.8}' +
@@ -5814,7 +5888,7 @@
             '.atp-ep__descr{margin-top:.3em;opacity:.55;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}' +
             '.atp-ep__st{align-self:center;margin-left:1em;white-space:nowrap;font-weight:700;padding:.35em .85em;border-radius:1.4em;background:rgba(255,255,255,.12)}' +
             '.atp-ep__st--go{background:#1F6FEB;color:#fff}.atp-ep__st--ok{color:#7ddc8a}' +
-            '.atp-ep.focus{background:#fff;color:#0b0d12;border-color:rgba(31,111,235,.35);transform:scale(1.008)}' +
+            '.atp-ep.focus{background:#fff;color:#0b0d12;border-color:rgba(31,111,235,.35)}' +
             '.atp-ep.focus .atp-ep__meta,.atp-ep.focus .atp-ep__date,.atp-ep.focus .atp-ep__descr{opacity:.72}' +
             '.atp-ep.focus .atp-q{background:#1F6FEB;color:#fff}' +
             '.atp-ep.focus .atp-ep__st{background:rgba(0,0,0,.09)}.atp-ep.focus .atp-ep__st--go{background:#1F6FEB;color:#fff}' +
@@ -5849,6 +5923,7 @@
                 {title: 'Зайву зірочку на не-аніме картках', subtitle: 'Кнопка стеження не захаращує картки фільмів і звичайних серіалів.'},
                 {title: 'Дублювання коду та витоки пам’яті', subtitle: 'Обмежено кеш DoramaUA та історію виборів, прибрано від’єднані DOM-вузли й конфлікт Manifest.plugins.'},
                 {title: 'ЗМІНЕНО', separator: true},
+                {title: 'Оптимізовано гортання списку серій', subtitle: 'Прибрано зайве пересканування колекції та переходи карток на кожному кроці, перевірку якості відкладено до зупинки.'},
                 {title: 'Поріг «Переглянуто» знижено до 85%', subtitle: 'Серія аніме, зупинена на титрах, тепер надійно позначається переглянутою.'},
                 {title: 'Виправлено парсер серій і сезонів', subtitle: 'Розпізнаються російські «1 серия», «[ТВ-2]», субдомени CDN Ashdi/zetvideo та рік на UAflix.'},
                 {title: 'Оновлено візуал карток і мобільну верстку', subtitle: 'Стилізовано дату серій, контраст фокусу, бейджі якості, обрізку довгих чипів та заглушки кадрів.'},
